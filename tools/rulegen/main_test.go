@@ -393,7 +393,7 @@ func TestConvertABPRules_MatchCaseSetsDNRFlag(t *testing.T) {
 	}
 }
 
-func TestConvertABPRules_ImportantRaisesBlockPriorityButBelowAllow(t *testing.T) {
+func TestConvertABPRules_ImportantRaisesBlockPriorityAboveExceptions(t *testing.T) {
 	r, kind, reason := parseABPLine("||example.com^/ads.js$important")
 	if kind != lineParsed {
 		t.Fatalf("kind=%v reason=%q", kind, reason)
@@ -405,8 +405,8 @@ func TestConvertABPRules_ImportantRaisesBlockPriorityButBelowAllow(t *testing.T)
 	if len(blocks) != 1 {
 		t.Fatalf("blocks=%d", len(blocks))
 	}
-	if blocks[0].Priority != 2 {
-		t.Fatalf("priority=%d", blocks[0].Priority)
+	if blocks[0].Priority != priorityImportantBlock {
+		t.Fatalf("priority=%d want %d", blocks[0].Priority, priorityImportantBlock)
 	}
 }
 
@@ -834,7 +834,7 @@ func TestRun_GeneratesRulesetsFromMixedInputs(t *testing.T) {
 		if len(exc) == 0 {
 			t.Fatalf("expected exceptions")
 		}
-		if exc[0].Action.Type != "allow" || exc[0].Priority != 3 {
+		if exc[0].Action.Type != "allow" || exc[0].Priority != priorityException {
 			t.Fatalf("exception=%+v", exc[0])
 		}
 	}
@@ -852,7 +852,7 @@ func TestRun_GeneratesRulesetsFromMixedInputs(t *testing.T) {
 		if len(allow) != 1 {
 			t.Fatalf("allowlist=%d", len(allow))
 		}
-		if allow[0].Action.Type != "allow" || allow[0].Priority != 4 {
+		if allow[0].Action.Type != "allow" || allow[0].Priority != priorityAllowlist {
 			t.Fatalf("allow=%+v", allow[0])
 		}
 		if strings.Join(allow[0].Condition.RequestDomains, ",") != "support.example.com" {
@@ -864,7 +864,7 @@ func TestRun_GeneratesRulesetsFromMixedInputs(t *testing.T) {
 	foundImportant := false
 	foundMatchCase := false
 	for _, r := range allBlocks {
-		if r.Priority == 2 {
+		if r.Priority == priorityImportantBlock {
 			foundImportant = true
 		}
 		if r.Condition.IsURLFilterCaseSensitive != nil && *r.Condition.IsURLFilterCaseSensitive {

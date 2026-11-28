@@ -35,6 +35,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -335,7 +336,7 @@ func run(ctx context.Context, opts options) error {
 	for _, d := range allowDomains {
 		allowlistCandidates = append(allowlistCandidates, ruleCandidate{
 			ActionType: "allow",
-			Priority:   4,
+			Priority:   priorityAllowlist,
 			Condition: condition{
 				RequestDomains: []string{d},
 			},
@@ -740,13 +741,19 @@ func isCosmeticRuleLine(line string) bool {
 	// ABP / uBO / AdGuard cosmetic rule markers.
 	// This is intentionally a bit broad: if a line contains one of these markers,
 	// it's almost certainly cosmetic/snippet filtering.
-	return strings.Contains(line, "##") ||
-		strings.Contains(line, "#@#") ||
-		strings.Contains(line, "#$#") ||
-		strings.Contains(line, "#@#$#") ||
-		strings.Contains(line, "#%#") ||
-		strings.Contains(line, "#@%#")
+	return cosmeticMarker.MatchString(line)
 }
+
+// cosmeticMarker matches the separators of cosmetic, scriptlet, and HTML
+// filtering rules, and their `@` exception forms: `##`, `#?#` (ABP extended
+// CSS), `#$#` (ABP snippets, AdGuard CSS injection), `#%#` (AdGuard
+// scriptlets), `#$?#`, `$$` (AdGuard HTML filtering), and so on.
+//
+// Missing one is not harmless: `example.com#?#.ad` would otherwise be read
+// as the plain domain line `example.com` and block the whole site.
+//
+// See https://adguard.com/kb/general/ad-filtering/create-own-filters/#cosmetic-rules
+var cosmeticMarker = regexp.MustCompile(`#@?[$%?]{0,2}#|\$@?\$`)
 
 // parseHostsDomains parses a hosts-file entry and returns the normalized domains
 // it maps (e.g. "0.0.0.0 ads.example.com tracker.example.net").
@@ -778,8 +785,13 @@ func parseHostsDomains(line string) ([]string, bool) {
 
 // parseDomainOnlyLine parses a single domain from a plain domain list line.
 func parseDomainOnlyLine(line string) (string, bool) {
-	// Strip inline comments.
+	// Strip inline comments. A `#` only starts a comment at the start of the
+	// line or after whitespace; anywhere else it is part of some other syntax
+	// (such as a cosmetic rule) and the line is not a plain domain.
 	if before, _, ok := strings.Cut(line, "#"); ok {
+		if before != "" && !strings.HasSuffix(before, " ") && !strings.HasSuffix(before, "\t") {
+			return "", false
+		}
 		line = before
 	}
 	line = strings.TrimSpace(line)
@@ -848,9 +860,9 @@ func parseABPLine(line string) (abpRule, lineParseKind, string) {
 		r.Host = host
 	}
 
-	path = strings.ReplaceAll(path, "^", "*")
-	urlFilter = strings.ReplaceAll(urlFilter, "^", "*")
-
+	// Keep `^` as is: DNR urlFilter supports it with ABP semantics (a separator
+	// character or the end of the URL). Rewriting it to `*` would widen rules, so
+	// that `||example.com/ad^` also matched `/admin`.
 	r.Path = path
 	r.URLFilter = urlFilter
 	return r, lineParsed, ""
@@ -1049,12 +1061,19 @@ func parseABPPattern(pattern string) (host, path, urlFilter string, ok bool) {
 		rest := s[i:]
 		switch delim {
 		case '^':
-			// `^` is a separator wildcard. If the rule continues with a path/query,
-			// preserve that to keep the rule high-signal.
-			if len(rest) >= 2 && (rest[1] == '/' || rest[1] == '?') {
+			// `^` is a separator placeholder. Only `||host^` (optionally followed by
+			// the `|` end anchor) matches the whole host. Anything else that follows,
+			// such as the common `||host^*/path` form, narrows the rule and must be
+			// preserved; dropping it would turn a path-specific rule into a block of
+			// the entire host and all of its subdomains.
+			switch {
+			case rest == "^" || rest == "^|":
+				return host, "", "", true
+			case rest[1] == '/' || rest[1] == '?':
 				return host, rest[1:], "", true
+			default:
+				return host, rest, "", true
 			}
-			return host, "", "", true
 		case '/', '?':
 			return host, rest, "", true
 		default:
@@ -1121,7 +1140,7 @@ func hostFromSchemeURLPattern(pat string) string {
 	}
 	rest := afterScheme[1]
 	hostPort := rest
-	if i := strings.IndexByte(rest, '/'); i >= 0 {
+	if i := strings.IndexAny(rest, "/?^|"); i >= 0 {
 		hostPort = rest[:i]
 	}
 	if hostPort == "" || strings.Contains(hostPort, "*") {
@@ -1216,6 +1235,24 @@ type condition struct {
 	ExcludedInitiatorDomains []string `json:"excludedInitiatorDomains,omitempty"`
 }
 
+// Static rule priorities. DNR picks the highest-priority matching rule, so the
+// order below mirrors ABP precedence: an `@@` exception beats a plain block, a
+// `$important` block beats an exception, and only an `@@...$important`
+// exception beats an important block. The opt-in allowlist ruleset outranks all
+// list-derived rules. Every value stays below the dynamic and session rule
+// priorities in background.js (90 and up), so user choices always win.
+//
+// See https://adguard.com/kb/general/ad-filtering/create-own-filters/#important-modifier
+// and the "Matching algorithm" section of
+// https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest
+const (
+	priorityBlock              = 1
+	priorityException          = 2
+	priorityImportantBlock     = 3
+	priorityImportantException = 4
+	priorityAllowlist          = 5
+)
+
 // convertABPRules converts parsed rules into DNR rule candidates, applying
 // safety/compatibility policies (allowlists, denylist, exception emission mode).
 func convertABPRules(abp []abpRule, allowSet, exceptionDenySet map[string]struct{}, exceptionsMode string, excludeMainFrame bool) (blocks []ruleCandidate, exceptions []ruleCandidate, stats convertStats, err error) {
@@ -1302,12 +1339,16 @@ func convertABPRules(abp []abpRule, allowSet, exceptionDenySet map[string]struct
 		c = canonicalizeCondition(c)
 
 		actionType := "block"
-		priority := 1
-		if r.Exception {
+		priority := priorityBlock
+		switch {
+		case r.Exception && r.Options.Important:
 			actionType = "allow"
-			priority = 3
-		} else if r.Options.Important {
-			priority = 2
+			priority = priorityImportantException
+		case r.Exception:
+			actionType = "allow"
+			priority = priorityException
+		case r.Options.Important:
+			priority = priorityImportantBlock
 		}
 
 		cand := ruleCandidate{
@@ -1395,9 +1436,9 @@ func urlFilterForDomain(domain, path string) string {
 		return base + "/"
 	}
 
-	// Ensure path begins with "/" or "?" for a reasonable URL shape.
+	// Ensure path begins with "/", "?", or "^" for a reasonable URL shape.
 	switch {
-	case strings.HasPrefix(path, "/"):
+	case strings.HasPrefix(path, "/"), strings.HasPrefix(path, "^"):
 		// ok
 	case strings.HasPrefix(path, "?"):
 		path = "/*" + path
@@ -1405,7 +1446,8 @@ func urlFilterForDomain(domain, path string) string {
 		path = "/*" + path
 	}
 
-	if strings.HasSuffix(path, "*") {
+	if strings.HasSuffix(path, "*") || strings.HasSuffix(path, "|") {
+		// Already open-ended, or explicitly anchored to the end of the URL.
 		return base + path
 	}
 	return base + path + "*"
@@ -1554,11 +1596,15 @@ func urlFilterHost(f string) string {
 	if s == "" {
 		return ""
 	}
-	if i := strings.IndexByte(s, '/'); i >= 0 {
+	if i := strings.IndexAny(s, urlFilterHostTerminators); i >= 0 {
 		return s[:i]
 	}
 	return s
 }
+
+// urlFilterHostTerminators are the characters that can end the host part of a
+// urlFilter or ABP pattern: a path, query, separator, wildcard, anchor, or port.
+const urlFilterHostTerminators = "/?^*|:"
 
 // urlFilterHostAny extracts a host from either a `||host/...` urlFilter or a
 // scheme URL pattern (e.g. `|https://host/...`), returning "" if unknown.

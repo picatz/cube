@@ -198,6 +198,13 @@ func TestConvertABPRules_PathSpecificRulesStayPathSpecific(t *testing.T) {
 			allows:     []string{"https://example.com/ads.json"},
 		},
 		{
+			// Root-only: `^|` anchors the separator to the end of the URL.
+			line:       "||ads.example.com^|",
+			wantFilter: "||ads.example.com^|",
+			blocks:     []string{"https://ads.example.com/", "https://cdn.ads.example.com/"},
+			allows:     []string{"https://ads.example.com/app.js"},
+		},
+		{
 			line:       "|https://example.com/banner^",
 			wantFilter: "|https://example.com/banner^",
 			blocks:     []string{"https://example.com/banner?id=1"},
@@ -229,14 +236,17 @@ func TestConvertABPRules_PathSpecificRulesStayPathSpecific(t *testing.T) {
 	}
 }
 
-// TestConvertABPRules_WholeHostForms checks that only the forms that really
-// name an entire host become requestDomains rules.
+// TestConvertABPRules_WholeHostForms checks that only the forms that name an
+// entire host become requestDomains rules.
+//
+// A bare `||ads.example.com` is a prefix match in ABP, so strictly it also
+// matches hosts such as `ads.example.com.evil.test`. Lists use it to mean the
+// host, and requestDomains is the narrower reading, so it is kept.
 func TestConvertABPRules_WholeHostForms(t *testing.T) {
 	t.Parallel()
 
 	for _, line := range []string{
 		"||ads.example.com^",
-		"||ads.example.com^|",
 		"||ads.example.com",
 	} {
 		c := convertSingleLine(t, line).Condition
@@ -368,12 +378,47 @@ func TestCommittedRulesets_NoWholeHostBlocksOfCriticalDomains(t *testing.T) {
 			}
 			matches := conditionMatcher(t, r.Condition)
 			for _, d := range criticalDomains {
-				for _, u := range []string{"https://" + d + "/", "https://www." + d + "/"} {
-					if matches(u) {
-						t.Errorf("%s: rule %d blocks every request to %s: %+v", filepath.Base(p), r.ID, d, r.Condition)
-					}
+				if blocksWholeHost(matches, d) {
+					t.Errorf("%s: rule %d blocks every request to %s: %+v", filepath.Base(p), r.ID, d, r.Condition)
 				}
 			}
+		}
+	}
+}
+
+// blocksWholeHost reports whether matches accepts both the root and an
+// arbitrary asset path on domain and its www subdomain, which only a rule
+// that is not narrowed by path does. Checking the root alone would flag
+// legitimate root-only rules such as `||example.com/|`.
+func blocksWholeHost(matches func(url string) bool, domain string) bool {
+	for _, host := range []string{domain, "www." + domain} {
+		for _, path := range []string{"/", "/cube-guard/asset.js?v=1"} {
+			if !matches("https://" + host + path) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func TestBlocksWholeHost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		c    condition
+		want bool
+	}{
+		{condition{RequestDomains: []string{"google.com"}}, true},
+		{condition{URLFilter: "||google.com/"}, true},
+		{condition{URLFilter: "||google.com^"}, true},
+		{condition{URLFilter: "||google.com/|"}, false},
+		{condition{URLFilter: "||google.com^|"}, false},
+		{condition{URLFilter: "||google.com^*/fastbutton?"}, false},
+		{condition{RequestDomains: []string{"ads.google.com"}}, false},
+	}
+	for _, tt := range tests {
+		if got := blocksWholeHost(conditionMatcher(t, tt.c), "google.com"); got != tt.want {
+			t.Errorf("blocksWholeHost(%+v)=%v want %v", tt.c, got, tt.want)
 		}
 	}
 }

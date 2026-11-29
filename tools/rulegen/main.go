@@ -1061,13 +1061,13 @@ func parseABPPattern(pattern string) (host, path, urlFilter string, ok bool) {
 		rest := s[i:]
 		switch delim {
 		case '^':
-			// `^` is a separator placeholder. Only `||host^` (optionally followed by
-			// the `|` end anchor) matches the whole host. Anything else that follows,
-			// such as the common `||host^*/path` form, narrows the rule and must be
-			// preserved; dropping it would turn a path-specific rule into a block of
-			// the entire host and all of its subdomains.
+			// `^` is a separator placeholder. Only a bare `||host^` matches the whole
+			// host. Anything else that follows, such as the common `||host^*/path`
+			// form or the root-only `||host^|`, narrows the rule and must be
+			// preserved; dropping it would turn the rule into a block of the entire
+			// host and all of its subdomains.
 			switch {
-			case rest == "^" || rest == "^|":
+			case rest == "^":
 				return host, "", "", true
 			case rest[1] == '/' || rest[1] == '?':
 				return host, rest[1:], "", true
